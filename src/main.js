@@ -4,7 +4,7 @@ const {
   app, BrowserWindow, Tray, Menu, globalShortcut, clipboard, ipcMain, shell, nativeImage, Notification,
 } = require('electron');
 const { Tools } = require('./tools');
-const { Downloader } = require('./downloader');
+const { Downloader, cancelError } = require('./downloader');
 const { parseYoutubeUrl } = require('./youtube');
 const { History } = require('./history');
 
@@ -14,7 +14,12 @@ let win = null;
 let tray = null;
 let quitting = false;
 let busy = false;
+let jobCancelled = false; // çalışan işe iptal istendi mi (iş başında sıfırlanır)
 let toolsReady = null; // devam eden ya da biten kurulum sözü
+let toolsDone = false;
+let active = 0; // çalışan yt-dlp işlemi sayısı
+let updating = null; // devam eden yt-dlp güncellemesi
+const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
 let tools;
 let downloader;
 let history;
@@ -80,9 +85,42 @@ function ensureTools() {
   if (!toolsReady) {
     toolsReady = tools
       .ensure((p) => send('tools:progress', p))
+      .then(() => { toolsDone = true; })
       .catch((err) => { toolsReady = null; throw err; });
   }
   return toolsReady;
+}
+
+// yt-dlp.exe çalışırken Windows dosyayı kilitler; bu yüzden her yt-dlp kullanımı sayılır
+// ve güncelleme yalnızca hiçbiri yokken yapılır.
+function ytdlpUpdate() {
+  if (updating) return updating;
+  if (!toolsDone || active > 0) return Promise.resolve(false);
+  updating = tools.updateYtdlp()
+    .catch(() => false) // çevrimdışı ya da hata: sessizce atla
+    .finally(() => { updating = null; });
+  return updating;
+}
+
+// isCancelled: iş başına iptal niyeti; beklemelerden sonra, yt-dlp başlamadan önce bakılır
+async function withYtdlp(fn, isCancelled = () => false) {
+  await ensureTools();
+  while (updating) await updating;
+  if (isCancelled()) throw cancelError();
+  active++;
+  try { return await fn(); } finally { active--; }
+}
+
+// yt-dlp sıfırdan farklı kodla çıkınca (err.ytdlp) yt-dlp'yi güncellemeyi dener; gerçekten güncellendiyse yalnızca bir kez yeniden dener
+async function withUpdateRetry(fn, isCancelled = () => false) {
+  try {
+    return await withYtdlp(fn, isCancelled);
+  } catch (err) {
+    if (!err.ytdlp) throw err; // yerel hata ya da iptal: güncelleme kontrolü yapılmaz
+    if (isCancelled()) throw cancelError(); // iptal istendiyse güncelleme de yeniden deneme de yok
+    if (!(await ytdlpUpdate())) throw err;
+    return withYtdlp(fn, isCancelled);
+  }
 }
 
 function createTray() {
@@ -114,8 +152,7 @@ function registerIpc() {
     const p = parseYoutubeUrl(url);
     if (!p) return { ok: false, error: 'Geçerli bir YouTube video linki değil.' };
     try {
-      await ensureTools();
-      const { raw, view } = await downloader.getInfo(p.url);
+      const { raw, view } = await withUpdateRetry(() => downloader.getInfo(p.url));
       infoCache.set(p.id, raw);
       if (infoCache.size > 20) infoCache.delete(infoCache.keys().next().value);
       return { ok: true, info: view, url: p.url };
@@ -130,8 +167,9 @@ function registerIpc() {
     if (!info) return { ok: false, error: 'Video bilgisi bulunamadı, linki yeniden yükle.' };
     if (busy) return { ok: false, error: 'Başka bir indirme sürüyor.' };
     busy = true;
+    jobCancelled = false; // iptal niyeti iş başına: önceki işten kalan etkilemez
     try {
-      const res = await downloader.run({
+      const res = await withUpdateRetry(() => downloader.run({
         url: p.url,
         info,
         options: {
@@ -144,7 +182,7 @@ function registerIpc() {
         },
         outDir: app.getPath('downloads'),
         onProgress: (prog) => send('job:progress', prog),
-      });
+      }), () => jobCancelled);
       if (options.addToList) {
         history.add({
           id: p.id,
@@ -185,7 +223,10 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.on('job:cancel', () => downloader.cancel());
+  ipcMain.on('job:cancel', () => {
+    if (busy) jobCancelled = true; // run() başlamadan ya da güncelleme beklenirken gelen iptal de kaybolmaz
+    downloader.cancel();
+  });
   ipcMain.on('shell:show', (_e, file) => {
     if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(file);
   });
@@ -207,11 +248,17 @@ app.whenReady().then(() => {
     }).show();
   }
 
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: true });
+  // Her açılışta aynı çağrı: önceki sürümden kalan argümansız kayıt da üzerine yazılır
+  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: true, args: ['--hidden'] });
 
   // İlk kurulum ve yt-dlp güncellemesi arka planda
   ensureTools().catch(() => {});
-  if (!process.argv.includes('--hidden') && !app.isPackaged) showWindow();
+  // Uzun açık kalan süreçte yt-dlp eskimesin: boştayken 6 saatte bir sessiz kontrol
+  setInterval(() => {
+    if (busy) return;
+    ytdlpUpdate();
+  }, UPDATE_EVERY_MS).unref();
+  if (!process.argv.includes('--hidden')) showWindow();
 });
 
 // Tepsi uygulaması: pencereler kapanınca çıkma

@@ -229,6 +229,27 @@ class Tools {
     }
     onProgress({ text: 'Araçlar hazır', percent: 1 });
   }
+
+  // Yalnızca yt-dlp'yi kontrol eder; gerçekten yeni sürüm yerleştirildiyse true döner.
+  // Çağıran, yt-dlp çalışırken (Windows dosyayı kilitler) bunu çağırmamalıdır.
+  updateYtdlp() {
+    if (!this._updating) {
+      this._updating = this._updateYtdlp().finally(() => { this._updating = null; });
+    }
+    return this._updating;
+  }
+
+  async _updateYtdlp() {
+    fs.mkdirSync(this.dir, { recursive: true });
+    const pkg = packages().find((p) => p.name === 'yt-dlp');
+    const dest = path.join(this.dir, pkg.files[0]);
+    const expected = parseSum(await fetchText(pkg.sumsUrl), pkg.sumName);
+    if (fs.existsSync(dest) && sha256File(dest) === expected) return false;
+    const tmp = path.join(this.dir, `${pkg.name}.download`);
+    await downloadVerified(pkg.url, tmp, expected);
+    placeAtomically(tmp, dest);
+    return true;
+  }
 }
 
 module.exports = { Tools };
