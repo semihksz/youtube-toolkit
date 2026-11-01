@@ -221,6 +221,66 @@ async function asyncUnitTests() {
     behavior = ytdlp('ok');
     dl.cancel();
     assert.strictEqual(dl.cancelled, false);
+
+    // 9) Gerçek main.js işleyicileri (sahte electron + sahte spawn): info:get -> job:start -> job:cancel -> info:get
+    const handlers = new Map();
+    const noop = () => {};
+    const win = {
+      webContents: { send: noop, isLoading: () => false, once: noop, on: noop, setWindowOpenHandler: noop },
+      loadFile: noop, on: noop, setMenu: noop, show: noop, hide: noop, focus: noop,
+      isMinimized: () => false, isDestroyed: () => false, isVisible: () => true,
+    };
+    let ready = null;
+    const fakeElectron = {
+      app: {
+        requestSingleInstanceLock: () => true, on: noop, quit: noop, isPackaged: false,
+        getPath: () => os.tmpdir(), setLoginItemSettings: noop,
+        whenReady: () => ({ then: (f) => { ready = f; } }),
+      },
+      BrowserWindow: function BrowserWindow() { return win; },
+      Tray: function Tray() { return { setToolTip: noop, setContextMenu: noop, on: noop }; },
+      Menu: { buildFromTemplate: () => ({}) },
+      globalShortcut: { register: () => true, unregisterAll: noop },
+      clipboard: { readText: () => '' },
+      ipcMain: { handle: (ch, fn) => handlers.set(ch, fn), on: (ch, fn) => handlers.set(ch, fn) },
+      shell: {},
+      nativeImage: { createFromPath: () => ({ resize: () => ({}) }) },
+      Notification: function Notification() { return { show: noop }; },
+    };
+    class FakeTools {
+      constructor() { Object.assign(this, fakeTools); }
+      ensure() { return Promise.resolve(); }
+      updateYtdlp() { return Promise.resolve(false); }
+    }
+    const Module = require('module');
+    const realLoad = Module._load;
+    Module._load = function load(request, parent, ...rest) {
+      if (request === 'electron') return fakeElectron;
+      if (request === './tools' && parent && /main\.js$/.test(parent.filename)) return { Tools: FakeTools };
+      return realLoad.call(this, request, parent, ...rest);
+    };
+    const mainPath = require.resolve('../src/main');
+    delete require.cache[mainPath];
+    try { require('../src/main'); } finally { Module._load = realLoad; }
+    ready();
+    const ipc = (ch, ...a) => handlers.get(ch)({}, ...a);
+    const urlA = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
+    const urlB = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const hangVideo = (args) => !args.includes('--dump-single-json') && !args.includes('--skip-download');
+    behavior = ytdlp('ok');
+    assert.strictEqual((await ipc('info:get', urlA)).ok, true);
+    started = waitFor(hangVideo);
+    behavior = hangOn(hangVideo, ytdlp('ok'));
+    const jobP = ipc('job:start', { url: urlA, options: { video: true, quality: 0 } });
+    await started;
+    handlers.get('job:cancel')({}); // arayüzdeki İptal düğmesi
+    const jobRes = await jobP;
+    assert.deepStrictEqual(jobRes, { ok: false, error: 'İptal edildi' }); // arayüz bunu "İndirme iptal edildi." yapar
+    onStart = null;
+    behavior = ytdlp('ok');
+    const again = await ipc('info:get', urlB); // "Başka link"
+    assert.strictEqual(again.ok, true, `iptalden sonra info:get hata verdi: ${again.error}`);
+    assert.strictEqual((await ipc('info:get', urlA)).ok, true);
   } finally {
     global.fetch = origFetch;
     cp.spawn = realSpawn;
