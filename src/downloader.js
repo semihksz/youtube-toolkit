@@ -26,6 +26,12 @@ function uniquePath(file) {
   }
 }
 
+function cancelError() {
+  const e = new Error('İptal edildi');
+  e.cancelled = true;
+  return e;
+}
+
 function killTree(child) {
   if (!child || child.exitCode !== null) return;
   if (isWin) execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], () => {});
@@ -108,6 +114,7 @@ class Downloader {
     this.tools = tools;
     this.child = null;
     this.cancelled = false;
+    this.running = false; // run() sürerken true
   }
 
   _run(args, { onLine, cwd } = {}) {
@@ -137,7 +144,7 @@ class Downloader {
       child.on('error', reject);
       child.on('close', (code) => {
         this.child = null;
-        if (this.cancelled) return reject(new Error('İptal edildi'));
+        if (this.cancelled) return reject(cancelError());
         if (code === 0) return resolve(out);
         const msg = err.split('\n').filter((l) => /ERROR/.test(l)).pop() || err.trim().split('\n').pop();
         reject(new Error(msg || `yt-dlp ${code} koduyla çıktı`));
@@ -146,7 +153,12 @@ class Downloader {
   }
 
   async getInfo(url) {
-    const out = await this._run(['--dump-single-json', '--no-playlist', '--no-warnings', url]);
+    let out;
+    try {
+      out = await this._run(['--dump-single-json', '--no-playlist', '--no-warnings', url]);
+    } finally {
+      if (!this.running) this.cancelled = false;
+    }
     const info = JSON.parse(out);
     const heights = [...new Set((info.formats || [])
       .filter((f) => f.vcodec && f.vcodec !== 'none' && f.height)
@@ -168,6 +180,8 @@ class Downloader {
   }
 
   cancel() {
+    // Çalışan bir şey yoksa bayrak kalıcı olarak takılmasın
+    if (!this.running && !this.child) return;
     this.cancelled = true;
     killTree(this.child);
   }
@@ -190,13 +204,14 @@ class Downloader {
     };
     const title = safeName(info.title);
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'yttk-'));
+    this.running = true;
     const files = []; // { src, name }
     const notes = [];
     const common = ['--no-playlist', '--no-warnings', '--newline', '--ffmpeg-location', this.tools.ffmpegDir];
 
     try {
       for (let i = 0; i < steps.length; i++) {
-        if (this.cancelled) throw new Error('İptal edildi');
+        if (this.cancelled) throw cancelError();
         const step = steps[i];
         const report = (frac, extra = '') =>
           onProgress({ percent: (i + frac) / steps.length, text: `${label[step]}${extra}` });
@@ -230,7 +245,7 @@ class Downloader {
           const sub = pickSubtitle(info);
           if (!sub) {
             notes.push('Bu videoda transkript bulunamadı.');
-          } else {
+          } else try {
             await this._run([...common, '--skip-download',
               sub.auto ? '--write-auto-subs' : '--write-subs',
               '--sub-langs', sub.lang, '--sub-format', 'json3',
@@ -247,17 +262,25 @@ class Downloader {
               files.push({ src: txtPath, name: `${title} - transkript.txt` });
               files.push({ src: srtPath, name: `${title} - transkript.${sub.lang}.srt` });
             }
+          } catch (err) {
+            if (this.cancelled) throw cancelError();
+            notes.push(`Transkript alınamadı: ${err.message}`);
           }
         }
 
         if (step === 'thumbnail') {
-          const base = `https://i.ytimg.com/vi/${info.id}`;
-          let res = await fetch(`${base}/maxresdefault.jpg`);
-          if (!res.ok) res = await fetch(`${base}/hqdefault.jpg`);
-          if (!res.ok) throw new Error('Kapak fotoğrafı alınamadı');
-          const p = path.join(work, 'thumb.jpg');
-          fs.writeFileSync(p, Buffer.from(await res.arrayBuffer()));
-          files.push({ src: p, name: `${title}.jpg` });
+          try {
+            const base = `https://i.ytimg.com/vi/${info.id}`;
+            let res = await fetch(`${base}/maxresdefault.jpg`);
+            if (!res.ok) res = await fetch(`${base}/hqdefault.jpg`);
+            if (!res.ok) throw new Error('Kapak fotoğrafı alınamadı');
+            const p = path.join(work, 'thumb.jpg');
+            fs.writeFileSync(p, Buffer.from(await res.arrayBuffer()));
+            files.push({ src: p, name: `${title}.jpg` });
+          } catch (err) {
+            if (this.cancelled) throw cancelError();
+            notes.push(`Kapak fotoğrafı alınamadı: ${err.message}`);
+          }
         }
 
         if (step === 'description') {
@@ -284,6 +307,8 @@ class Downloader {
       });
       return { file: zipPath, notes, count: files.length };
     } finally {
+      this.running = false;
+      this.cancelled = false;
       fs.rmSync(work, { recursive: true, force: true });
     }
   }
