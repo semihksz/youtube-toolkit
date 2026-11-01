@@ -312,4 +312,4 @@ class Downloader {
   }
 }
 
-module.exports = { Downloader, json3Cues, cuesToTimestamped, cuesToSrt, pickSubtitle, safeName };
+module.exports = { Downloader, cancelError, json3Cues, cuesToTimestamped, cuesToSrt, pickSubtitle, safeName };

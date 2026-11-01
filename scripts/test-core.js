@@ -247,23 +247,31 @@ async function asyncUnitTests() {
       nativeImage: { createFromPath: () => ({ resize: () => ({}) }) },
       Notification: function Notification() { return { show: noop }; },
     };
+    let toolsEnsure = () => Promise.resolve();
+    let toolsUpdate = () => Promise.resolve(false);
+    let updateCalls = 0;
     class FakeTools {
       constructor() { Object.assign(this, fakeTools); }
-      ensure() { return Promise.resolve(); }
-      updateYtdlp() { return Promise.resolve(false); }
+      ensure() { return toolsEnsure(); }
+      updateYtdlp() { updateCalls++; return toolsUpdate(); }
     }
     const Module = require('module');
-    const realLoad = Module._load;
-    Module._load = function load(request, parent, ...rest) {
-      if (request === 'electron') return fakeElectron;
-      if (request === './tools' && parent && /main\.js$/.test(parent.filename)) return { Tools: FakeTools };
-      return realLoad.call(this, request, parent, ...rest);
+    // main.js'i her çağrıda sıfırdan yükler (modül durumu: busy, toolsReady, updating...)
+    const bootMain = () => {
+      const realLoad = Module._load;
+      Module._load = function load(request, parent, ...rest) {
+        if (request === 'electron') return fakeElectron;
+        if (request === './tools' && parent && /main\.js$/.test(parent.filename)) return { Tools: FakeTools };
+        return realLoad.call(this, request, parent, ...rest);
+      };
+      handlers.clear();
+      delete require.cache[require.resolve('../src/main')];
+      try { require('../src/main'); } finally { Module._load = realLoad; }
+      ready();
+      return (ch, ...a) => handlers.get(ch)({}, ...a);
     };
-    const mainPath = require.resolve('../src/main');
-    delete require.cache[mainPath];
-    try { require('../src/main'); } finally { Module._load = realLoad; }
-    ready();
-    const ipc = (ch, ...a) => handlers.get(ch)({}, ...a);
+    const deferred = () => { const d = {}; d.promise = new Promise((res) => { d.resolve = res; }); return d; };
+    let ipc = bootMain();
     const urlA = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
     const urlB = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
     const hangVideo = (args) => !args.includes('--dump-single-json') && !args.includes('--skip-download');
@@ -281,6 +289,74 @@ async function asyncUnitTests() {
     const again = await ipc('info:get', urlB); // "Başka link"
     assert.strictEqual(again.ok, true, `iptalden sonra info:get hata verdi: ${again.error}`);
     assert.strictEqual((await ipc('info:get', urlA)).ok, true);
+
+    // Sonraki iş iptalden etkilenmez; iş yokken gelen iptal etkisizdir
+    handlers.get('job:cancel')({});
+    behavior = ytdlp('ok');
+    const okJob = await ipc('job:start', { url: urlA, options: { video: true, quality: 0 } });
+    assert.strictEqual(okJob.ok, true, `iş yokken gelen iptal sonraki işi bozdu: ${okJob.error}`);
+
+    // 10) İptal, run() başlamadan önceki beklemelerde kaybolmaz
+    const spawned = () => children.length;
+    const neverStarted = (before) => assert.strictEqual(spawned(), before, 'iptalden sonra yeni yt-dlp süreci başladı');
+    const afterCancelWorks = async (label) => {
+      behavior = ytdlp('ok');
+      const info2 = await ipc('info:get', urlB);
+      assert.strictEqual(info2.ok, true, `${label}: iptalden sonra info:get hata verdi: ${info2.error}`);
+      assert.strictEqual((await ipc('info:get', urlA)).ok, true);
+      const j = await ipc('job:start', { url: urlA, options: { video: true, quality: 0 } });
+      assert.strictEqual(j.ok, true, `${label}: iptalden sonra yeni iş başlamadı: ${j.error}`);
+    };
+
+    // 10a) Güncelleme beklerken iptal: job:start, run() öncesi `while (updating)` içinde bekliyor
+    // (araç kurulumu beklemesi de aynı pencere: job:start ancak araçlar hazırken çalışabilir)
+    {
+      ipc = bootMain();
+      assert.strictEqual((await ipc('info:get', urlA)).ok, true);
+      const upd = deferred();
+      toolsUpdate = () => upd.promise;
+      // B için yt-dlp hatası: info:get güncelleme kontrolünü başlatır ve bekler
+      behavior = (args, child) => {
+        if (args.includes(urlB)) return child.finish(1, '', 'ERROR: Sign in to confirm');
+        return ytdlp('ok')(args, child);
+      };
+      const failingInfo = ipc('info:get', urlB);
+      for (let i = 0; i < 20 && updateCalls === 0; i++) await tick();
+      assert.ok(updateCalls > 0, 'güncelleme kontrolü başlamadı');
+      const before = spawned();
+      const jobP2 = ipc('job:start', { url: urlA, options: { video: true, quality: 0 } });
+      await tick();
+      handlers.get('job:cancel')({});
+      upd.resolve(false);
+      assert.strictEqual((await failingInfo).ok, false);
+      assert.deepStrictEqual(await jobP2, { ok: false, error: 'İptal edildi' });
+      neverStarted(before);
+      toolsUpdate = () => Promise.resolve(false);
+      await afterCancelWorks('10a');
+    }
+
+    // 10b) yt-dlp hatası sonrası güncelleme sırasında iptal: yeniden deneme başlamaz
+    {
+      ipc = bootMain();
+      assert.strictEqual((await ipc('info:get', urlA)).ok, true);
+      const upd = deferred();
+      toolsUpdate = () => upd.promise;
+      behavior = (args, child) => {
+        if (hangVideo(args)) return child.finish(1, '', 'ERROR: Requested format is not available');
+        return ytdlp('ok')(args, child);
+      };
+      updateCalls = 0;
+      const jobP3 = ipc('job:start', { url: urlA, options: { video: true, quality: 0 } });
+      for (let i = 0; i < 50 && updateCalls === 0; i++) await tick();
+      assert.ok(updateCalls > 0, 'hata sonrası güncelleme kontrolü başlamadı');
+      const before = spawned();
+      handlers.get('job:cancel')({});
+      upd.resolve(true); // yt-dlp güncellendi: iptal yoksa yeniden denenirdi
+      assert.deepStrictEqual(await jobP3, { ok: false, error: 'İptal edildi' });
+      neverStarted(before);
+      toolsUpdate = () => Promise.resolve(false);
+      await afterCancelWorks('10b');
+    }
   } finally {
     global.fetch = origFetch;
     cp.spawn = realSpawn;

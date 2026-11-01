@@ -4,7 +4,7 @@ const {
   app, BrowserWindow, Tray, Menu, globalShortcut, clipboard, ipcMain, shell, nativeImage, Notification,
 } = require('electron');
 const { Tools } = require('./tools');
-const { Downloader } = require('./downloader');
+const { Downloader, cancelError } = require('./downloader');
 const { parseYoutubeUrl } = require('./youtube');
 const { History } = require('./history');
 
@@ -14,6 +14,7 @@ let win = null;
 let tray = null;
 let quitting = false;
 let busy = false;
+let jobCancelled = false; // çalışan işe iptal istendi mi (iş başında sıfırlanır)
 let toolsReady = null; // devam eden ya da biten kurulum sözü
 let toolsDone = false;
 let active = 0; // çalışan yt-dlp işlemi sayısı
@@ -101,21 +102,24 @@ function ytdlpUpdate() {
   return updating;
 }
 
-async function withYtdlp(fn) {
+// isCancelled: iş başına iptal niyeti; beklemelerden sonra, yt-dlp başlamadan önce bakılır
+async function withYtdlp(fn, isCancelled = () => false) {
   await ensureTools();
   while (updating) await updating;
+  if (isCancelled()) throw cancelError();
   active++;
   try { return await fn(); } finally { active--; }
 }
 
 // yt-dlp sıfırdan farklı kodla çıkınca (err.ytdlp) yt-dlp'yi güncellemeyi dener; gerçekten güncellendiyse yalnızca bir kez yeniden dener
-async function withUpdateRetry(fn) {
+async function withUpdateRetry(fn, isCancelled = () => false) {
   try {
-    return await withYtdlp(fn);
+    return await withYtdlp(fn, isCancelled);
   } catch (err) {
     if (!err.ytdlp) throw err; // yerel hata ya da iptal: güncelleme kontrolü yapılmaz
+    if (isCancelled()) throw cancelError(); // iptal istendiyse güncelleme de yeniden deneme de yok
     if (!(await ytdlpUpdate())) throw err;
-    return withYtdlp(fn);
+    return withYtdlp(fn, isCancelled);
   }
 }
 
@@ -163,6 +167,7 @@ function registerIpc() {
     if (!info) return { ok: false, error: 'Video bilgisi bulunamadı, linki yeniden yükle.' };
     if (busy) return { ok: false, error: 'Başka bir indirme sürüyor.' };
     busy = true;
+    jobCancelled = false; // iptal niyeti iş başına: önceki işten kalan etkilemez
     try {
       const res = await withUpdateRetry(() => downloader.run({
         url: p.url,
@@ -177,7 +182,7 @@ function registerIpc() {
         },
         outDir: app.getPath('downloads'),
         onProgress: (prog) => send('job:progress', prog),
-      }));
+      }), () => jobCancelled);
       if (options.addToList) {
         history.add({
           id: p.id,
@@ -218,7 +223,10 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.on('job:cancel', () => downloader.cancel());
+  ipcMain.on('job:cancel', () => {
+    if (busy) jobCancelled = true; // run() başlamadan ya da güncelleme beklenirken gelen iptal de kaybolmaz
+    downloader.cancel();
+  });
   ipcMain.on('shell:show', (_e, file) => {
     if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(file);
   });
