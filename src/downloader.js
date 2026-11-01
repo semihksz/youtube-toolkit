@@ -117,14 +117,15 @@ class Downloader {
     this.running = false; // run() sürerken true
   }
 
-  _run(args, { onLine, cwd } = {}) {
+  // track=false (getInfo): süreç iş takibine girmez; cancel() ona dokunmaz, iptal bayrağı onu etkilemez
+  _run(args, { onLine, cwd, track = true } = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn(this.tools.ytdlp, args, {
         cwd,
         env: this.tools.env(),
         windowsHide: true,
       });
-      this.child = child;
+      if (track) this.child = child;
       let out = '';
       let err = '';
       let buf = '';
@@ -143,22 +144,19 @@ class Downloader {
       child.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
       child.on('error', reject);
       child.on('close', (code) => {
-        this.child = null;
-        if (this.cancelled) return reject(cancelError());
+        if (track) this.child = null;
+        if (track && this.cancelled) return reject(cancelError());
         if (code === 0) return resolve(out);
         const msg = err.split('\n').filter((l) => /ERROR/.test(l)).pop() || err.trim().split('\n').pop();
-        reject(new Error(msg || `yt-dlp ${code} koduyla çıktı`));
+        const e = new Error(msg || `yt-dlp ${code} koduyla çıktı`);
+        e.ytdlp = true; // yt-dlp sıfırdan farklı kodla çıktı
+        reject(e);
       });
     });
   }
 
   async getInfo(url) {
-    let out;
-    try {
-      out = await this._run(['--dump-single-json', '--no-playlist', '--no-warnings', url]);
-    } finally {
-      if (!this.running) this.cancelled = false;
-    }
+    const out = await this._run(['--dump-single-json', '--no-playlist', '--no-warnings', url], { track: false });
     const info = JSON.parse(out);
     const heights = [...new Set((info.formats || [])
       .filter((f) => f.vcodec && f.vcodec !== 'none' && f.height)
@@ -180,8 +178,8 @@ class Downloader {
   }
 
   cancel() {
-    // Çalışan bir şey yoksa bayrak kalıcı olarak takılmasın
-    if (!this.running && !this.child) return;
+    // Çalışan iş yoksa bayrak kalıcı olarak takılmasın
+    if (!this.running) return;
     this.cancelled = true;
     killTree(this.child);
   }

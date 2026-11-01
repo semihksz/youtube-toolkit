@@ -61,8 +61,9 @@ async function asyncUnitTests() {
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
-    child.pid = 1;
+    child.pid = children.length + 1;
     child.exitCode = null;
+    child.killed = false; // iptal ile öldürüldü mü
     child.finish = (code, out = '', err = '') => {
       if (child.exitCode !== null) return;
       child.exitCode = code;
@@ -70,13 +71,18 @@ async function asyncUnitTests() {
       if (err) child.stderr.write(err);
       setImmediate(() => child.emit('close', code));
     };
-    child.kill = () => child.finish(1);
+    child.kill = () => { child.killed = true; child.finish(1); };
+    child.args = args;
     children.push(child);
-    setImmediate(() => behavior(args, child));
+    setImmediate(() => behavior(args, child, child));
     return child;
   };
-  // taskkill yerine sahte süreci bitirir
-  cp.execFile = (_cmd, _args, cb) => { children[children.length - 1].finish(1); if (cb) cb(); };
+  // taskkill yerine, PID'si verilen sahte süreci öldürür
+  cp.execFile = (_cmd, args, cb) => {
+    const target = children.find((c) => String(c.pid) === args[1]);
+    if (target) target.kill();
+    if (cb) cb();
+  };
   delete require.cache[require.resolve('../src/downloader')];
   const { Downloader: FakeDl } = require('../src/downloader');
 
@@ -103,14 +109,26 @@ async function asyncUnitTests() {
   };
 
   try {
-    // 1) İptalden sonra getInfo çalışır; iş yokken cancel() sonrakini bozmaz
+    // Belirli bir yt-dlp sürecinin başladığı anı söz ile bekler (süre tahmini yok)
+    let onStart = null;
+    const waitFor = (match) => new Promise((resolve) => { onStart = (child) => { if (match(child.args)) resolve(child); return match(child.args); }; });
+    // waitFor ile beklenen süreç asılı kalır (iptal bekler); diğerleri verilen davranışla sonuçlanır
+    const hangOn = (_match, rest) => (args, child) => {
+      if (onStart && onStart(child)) return undefined;
+      return rest(args, child);
+    };
+
+    // 1) İş sürerken gelen iptalden sonra getInfo çalışır; iş yokken cancel() sonrakini bozmaz
     const dl = new FakeDl(fakeTools);
-    behavior = () => {}; // asılı kalır, iptal bekler
-    const p = dl.getInfo('u');
-    await tick();
-    await tick();
+    const isVideo = (a) => !a.includes('--dump-single-json') && !a.includes('--skip-download');
+    let started = waitFor(isVideo);
+    behavior = hangOn(isVideo, ytdlp('ok'));
+    const job1 = dl.run({ url: 'u', info, options: { video: true }, outDir });
+    const c1 = await started;
     dl.cancel();
-    await assert.rejects(p, /İptal edildi/);
+    await assert.rejects(job1, /İptal edildi/);
+    assert.ok(c1.killed, 'video süreci iptalde öldürülmedi');
+    onStart = null;
     behavior = ytdlp('ok');
     assert.strictEqual((await dl.getInfo('u')).view.id, 'jNQXAC9IVRw');
     dl.cancel(); // çalışan iş yok
@@ -148,21 +166,61 @@ async function asyncUnitTests() {
     await assert.rejects(dl.run({ url: 'u', info, options: { transcript: true }, outDir }), /Transkript alınamadı/);
 
     // 6) Kullanıcı iptali not'a dönüşmez, iş 'İptal edildi' ile durur; sonra yeni iş çalışır
-    behavior = (args, child) => { if (!args.includes('--skip-download')) ytdlp('ok')(args, child); };
+    // İptal tam transkript süreci başladığında yapılır; video süreci o ana kadar bitmiş olmalı
+    const isTranscript = (a) => a.includes('--skip-download');
+    started = waitFor(isTranscript);
+    behavior = hangOn(isTranscript, ytdlp('ok'));
+    const before = fs.readdirSync(outDir).length;
     const pr = dl.run({ url: 'u', info, options: opts, outDir });
-    for (let i = 0; i < 100 && !dl.child; i++) await new Promise((r) => setTimeout(r, 10));
-    while (dl.child && !dl.child.stdout.listenerCount('data')) await tick();
-    // video adımı bitip transkript (asılı) adımına geçene kadar bekle
-    for (let i = 0; i < 200; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      if (dl.child && children.length >= 2 && dl.child === children[children.length - 1] && dl.child.exitCode === null) break;
-    }
+    const tChild = await started;
+    assert.strictEqual(dl.child, tChild, 'iptal yanlış aşamada: aktif süreç transkript değil');
+    assert.ok(children.some((c) => isVideo(c.args) && c.exitCode === 0), 'video adımı bitmemiş');
     dl.cancel();
-    await assert.rejects(pr, /İptal edildi/);
+    const e6 = await pr.catch((e) => e);
+    assert.ok(tChild.killed, 'transkript süreci öldürülmedi');
+    assert.ok(e6 instanceof Error && e6.cancelled && /İptal edildi/.test(e6.message), 'iptal not\'a döndü ya da başarıyla bitti');
+    assert.strictEqual(fs.readdirSync(outDir).length, before, 'iptalde ZIP üretilmemeli');
+    onStart = null;
     assert.strictEqual(dl.cancelled, false);
     assert.strictEqual(dl.running, false);
     behavior = ytdlp('ok');
     assert.ok((await dl.run({ url: 'u', info, options: { video: true }, outDir })).file);
+
+    // 7) Hata işareti: yt-dlp çıkış hatası err.ytdlp taşır; yerel hata (bozuk JSON) ve iptal taşımaz
+    behavior = (args, child) => child.finish(1, '', 'ERROR: Video unavailable');
+    const e1 = await dl.getInfo('u').catch((e) => e);
+    assert.strictEqual(e1.ytdlp, true);
+    assert.match(e1.message, /Video unavailable/);
+    behavior = (args, child) => child.finish(0, '{bozuk');
+    const e2 = await dl.getInfo('u').catch((e) => e);
+    assert.ok(e2 instanceof Error && !e2.ytdlp, 'JSON hatası ytdlp işareti taşımamalı');
+    started = waitFor(isVideo);
+    behavior = hangOn(isVideo, ytdlp('ok'));
+    const job7 = dl.run({ url: 'u', info, options: { video: true }, outDir });
+    await started;
+    dl.cancel();
+    const e3 = await job7.catch((e) => e);
+    assert.ok(e3.cancelled && !e3.ytdlp, 'iptal ytdlp işareti taşımamalı');
+    onStart = null;
+
+    // 8) İndirme sürerken getInfo çalışır; cancel() indirme sürecini öldürür, getInfo'yu etkilemez
+    started = waitFor(isVideo);
+    behavior = hangOn(isVideo, ytdlp('ok'));
+    const job8 = dl.run({ url: 'u', info, options: { video: true }, outDir });
+    const dlChild = await started;
+    assert.strictEqual(dl.child, dlChild);
+    assert.strictEqual((await dl.getInfo('u')).view.id, 'jNQXAC9IVRw');
+    assert.strictEqual(dl.child, dlChild, 'getInfo indirme sürecini ezdi');
+    assert.strictEqual(dlChild.exitCode, null);
+    dl.cancel();
+    await assert.rejects(job8, /İptal edildi/);
+    assert.ok(dlChild.killed, 'indirme süreci öldürülmedi');
+    assert.ok(children.filter((c) => c.args.includes('--dump-single-json')).every((c) => !c.killed));
+    onStart = null;
+    // getInfo çalışırken (iş yokken) gelen cancel() hiçbir şeyi öldürmez ve bayrak bırakmaz
+    behavior = ytdlp('ok');
+    dl.cancel();
+    assert.strictEqual(dl.cancelled, false);
   } finally {
     global.fetch = origFetch;
     cp.spawn = realSpawn;

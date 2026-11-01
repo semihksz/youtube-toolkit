@@ -108,12 +108,12 @@ async function withYtdlp(fn) {
   try { return await fn(); } finally { active--; }
 }
 
-// İptal dışı bir hatada yt-dlp'yi güncellemeyi dener; gerçekten güncellendiyse yalnızca bir kez yeniden dener
+// yt-dlp sıfırdan farklı kodla çıkınca (err.ytdlp) yt-dlp'yi güncellemeyi dener; gerçekten güncellendiyse yalnızca bir kez yeniden dener
 async function withUpdateRetry(fn) {
   try {
     return await withYtdlp(fn);
   } catch (err) {
-    if (err.cancelled) throw err;
+    if (!err.ytdlp) throw err; // yerel hata ya da iptal: güncelleme kontrolü yapılmaz
     if (!(await ytdlpUpdate())) throw err;
     return withYtdlp(fn);
   }
