@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src https://i.ytimg.com https://*.ytimg.com data:;">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YT Toolkit</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <!-- Araç kurulumu -->
+    <section id="view-setup" hidden>
+      <h1>İlk kurulum</h1>
+      <p class="muted">Gerekli araçlar (yt-dlp, ffmpeg, deno) indiriliyor. Bu işlem bir kez yapılır.</p>
+      <div class="bar"><div id="setup-bar"></div></div>
+      <p id="setup-text" class="muted small"></p>
+      <p id="setup-error" class="error" hidden></p>
+      <button id="setup-retry" hidden>Tekrar dene</button>
+    </section>
+
+    <!-- Link girişi -->
+    <section id="view-input" hidden>
+      <h1>YouTube linkini yapıştır</h1>
+      <p class="muted">Linki kopyalayıp <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Y</kbd> tuşlarına basman yeterli. Burada elle de yapıştırabilirsin.</p>
+      <form id="url-form">
+        <input id="url-input" type="text" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" spellcheck="false">
+        <button type="submit" class="primary">Yükle</button>
+      </form>
+      <p id="input-error" class="error" hidden></p>
+      <button id="open-history" class="link">Geçmiş listesi</button>
+    </section>
+
+    <!-- Geçmiş -->
+    <section id="view-history" hidden>
+      <div class="row-between">
+        <h1>Geçmiş</h1>
+        <button id="history-back">Geri</button>
+      </div>
+      <p id="history-empty" class="muted" hidden>Henüz bir şey yok. İndirirken "Geçmiş listesine ekle" kutusu işaretliyse videolar burada görünür.</p>
+      <p id="history-msg" class="muted small" hidden></p>
+      <ul id="history-list"></ul>
+      <button id="history-clear" class="link" hidden>Listeyi temizle</button>
+    </section>
+
+    <!-- Yükleniyor -->
+    <section id="view-loading" hidden>
+      <div class="spinner"></div>
+      <p class="muted">Video bilgisi alınıyor…</p>
+    </section>
+
+    <!-- Seçenekler -->
+    <section id="view-options" hidden>
+      <div class="card">
+        <img id="thumb" alt="">
+        <div class="meta">
+          <div id="title" class="title"></div>
+          <div id="sub" class="muted small"></div>
+        </div>
+      </div>
+
+      <div class="options">
+        <label class="opt"><input type="checkbox" id="o-video" checked>
+          <span>Video <small>.mp4</small></span>
+          <select id="o-quality" aria-label="Video kalitesi"></select>
+        </label>
+        <label class="opt"><input type="checkbox" id="o-audio">
+          <span>Ses <small>.mp3</small></span>
+        </label>
+        <label class="opt"><input type="checkbox" id="o-transcript">
+          <span>Transkript <small id="transcript-note">.txt + .srt</small></span>
+        </label>
+        <label class="opt"><input type="checkbox" id="o-thumbnail">
+          <span>Kapak fotoğrafı <small>.jpg</small></span>
+        </label>
+        <label class="opt"><input type="checkbox" id="o-description">
+          <span>Açıklama <small>.txt</small></span>
+        </label>
+      </div>
+
+      <label class="opt extra"><input type="checkbox" id="o-history" checked>
+        <span>Geçmiş listesine ekle <small>kapak kopyalanmaz, YouTube'dan gösterilir</small></span>
+      </label>
+
+      <p class="muted small">Seçilenler tek bir ZIP dosyası olarak İndirilenler klasörüne kaydedilir.</p>
+      <div class="row">
+        <button id="back">Başka link</button>
+        <button id="download" class="primary">İndir</button>
+      </div>
+    </section>
+
+    <!-- İlerleme -->
+    <section id="view-progress" hidden>
+      <h1 id="progress-title">İndiriliyor…</h1>
+      <div class="bar"><div id="progress-bar"></div></div>
+      <p id="progress-text" class="muted small"></p>
+      <button id="cancel">İptal</button>
+    </section>
+
+    <!-- Bitti -->
+    <section id="view-done" hidden>
+      <div class="check">✓</div>
+      <h1>Hazır</h1>
+      <p id="done-file" class="muted small"></p>
+      <p id="done-notes" class="muted small"></p>
+      <div class="row">
+        <button id="again">Yeni indirme</button>
+        <button id="show" class="primary">Klasörde göster</button>
+      </div>
+    </section>
+
+    <!-- Hata -->
+    <section id="view-error" hidden>
+      <h1>Bir sorun oldu</h1>
+      <p id="error-text" class="error"></p>
+      <button id="error-back" class="primary">Geri dön</button>
+    </section>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>

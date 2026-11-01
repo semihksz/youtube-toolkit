@@ -1,0 +1,220 @@
+const fs = require('fs');
+const path = require('path');
+const {
+  app, BrowserWindow, Tray, Menu, globalShortcut, clipboard, ipcMain, shell, nativeImage, Notification,
+} = require('electron');
+const { Tools } = require('./tools');
+const { Downloader } = require('./downloader');
+const { parseYoutubeUrl } = require('./youtube');
+const { History } = require('./history');
+
+const SHORTCUT = 'CommandOrControl+Shift+Y';
+
+let win = null;
+let tray = null;
+let quitting = false;
+let busy = false;
+let toolsReady = null; // devam eden ya da biten kurulum sözü
+let tools;
+let downloader;
+let history;
+const infoCache = new Map(); // video id -> yt-dlp ham bilgisi
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => openFromClipboard());
+}
+
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 480,
+    height: 700,
+    show: false,
+    autoHideMenuBar: true,
+    resizable: false,
+    maximizable: false,
+    title: 'YT Toolkit',
+    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
+    backgroundColor: '#14151a',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  win.setMenu(null);
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.on('close', (e) => {
+    if (!quitting) { e.preventDefault(); win.hide(); }
+  });
+  // Dışarıdaki linkler uygulama içinde açılmasın
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function openFromClipboard() {
+  const parsed = parseYoutubeUrl(clipboard.readText());
+  showWindow();
+  const payload = { url: parsed ? parsed.url : null };
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', () => send('open', payload));
+  } else {
+    send('open', payload);
+  }
+}
+
+function ensureTools() {
+  if (!toolsReady) {
+    toolsReady = tools
+      .ensure((p) => send('tools:progress', p))
+      .catch((err) => { toolsReady = null; throw err; });
+  }
+  return toolsReady;
+}
+
+function createTray() {
+  const icon = nativeImage.createFromPath(path.join(__dirname, '..', 'assets', 'icon.png'))
+    .resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip(`YT Toolkit — ${SHORTCUT.replace('CommandOrControl', 'Ctrl')}`);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Panodaki linki aç', click: openFromClipboard },
+    { label: 'Pencereyi göster', click: showWindow },
+    { type: 'separator' },
+    { label: 'Çıkış', click: () => { quitting = true; app.quit(); } },
+  ]));
+  tray.on('click', openFromClipboard);
+}
+
+function registerIpc() {
+  ipcMain.handle('tools:ensure', async () => {
+    try { await ensureTools(); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+
+  ipcMain.handle('url:parse', (_e, text) => {
+    const p = parseYoutubeUrl(text);
+    return p ? { ok: true, ...p } : { ok: false };
+  });
+
+  ipcMain.handle('info:get', async (_e, url) => {
+    const p = parseYoutubeUrl(url);
+    if (!p) return { ok: false, error: 'Geçerli bir YouTube video linki değil.' };
+    try {
+      await ensureTools();
+      const { raw, view } = await downloader.getInfo(p.url);
+      infoCache.set(p.id, raw);
+      if (infoCache.size > 20) infoCache.delete(infoCache.keys().next().value);
+      return { ok: true, info: view, url: p.url };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('job:start', async (_e, { url, options }) => {
+    const p = parseYoutubeUrl(url);
+    const info = p && infoCache.get(p.id);
+    if (!info) return { ok: false, error: 'Video bilgisi bulunamadı, linki yeniden yükle.' };
+    if (busy) return { ok: false, error: 'Başka bir indirme sürüyor.' };
+    busy = true;
+    try {
+      const res = await downloader.run({
+        url: p.url,
+        info,
+        options: {
+          video: Boolean(options.video),
+          audio: Boolean(options.audio),
+          transcript: Boolean(options.transcript),
+          thumbnail: Boolean(options.thumbnail),
+          description: Boolean(options.description),
+          quality: Number(options.quality) || 0,
+        },
+        outDir: app.getPath('downloads'),
+        onProgress: (prog) => send('job:progress', prog),
+      });
+      if (options.addToList) {
+        history.add({
+          id: p.id,
+          title: info.title,
+          channel: info.uploader || info.channel || '',
+          duration: info.duration || 0,
+          file: res.file,
+        });
+      }
+      if (!win || !win.isVisible()) {
+        new Notification({ title: 'İndirme tamamlandı', body: path.basename(res.file) }).show();
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    } finally {
+      busy = false;
+    }
+  });
+
+  ipcMain.handle('history:list', () => history.list());
+  ipcMain.handle('history:remove', (_e, id) => {
+    history.remove(String(id));
+    return history.list();
+  });
+  ipcMain.handle('history:clear', () => {
+    history.clear();
+    return [];
+  });
+  ipcMain.on('history:open', (_e, id) => {
+    if (/^[A-Za-z0-9_-]{11}$/.test(id)) shell.openExternal(`https://www.youtube.com/watch?v=${id}`);
+  });
+  // ZIP hâlâ yerindeyse klasörde göster; silinmişse false döner
+  ipcMain.handle('history:show', (_e, id) => {
+    const item = history.list().find((x) => x.id === id);
+    if (!item || !item.file || !fs.existsSync(item.file)) return false;
+    shell.showItemInFolder(item.file);
+    return true;
+  });
+
+  ipcMain.on('job:cancel', () => downloader.cancel());
+  ipcMain.on('shell:show', (_e, file) => {
+    if (typeof file === 'string' && path.isAbsolute(file)) shell.showItemInFolder(file);
+  });
+  ipcMain.on('win:hide', () => win && win.hide());
+}
+
+app.whenReady().then(() => {
+  tools = new Tools(path.join(app.getPath('userData'), 'tools'));
+  downloader = new Downloader(tools);
+  history = new History(path.join(app.getPath('userData'), 'history.json'));
+  registerIpc();
+  createWindow();
+  createTray();
+
+  if (!globalShortcut.register(SHORTCUT, openFromClipboard)) {
+    new Notification({
+      title: 'Kısayol kaydedilemedi',
+      body: `${SHORTCUT} başka bir uygulama tarafından kullanılıyor. Tepsi simgesine tıklayabilirsin.`,
+    }).show();
+  }
+
+  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: true });
+
+  // İlk kurulum ve yt-dlp güncellemesi arka planda
+  ensureTools().catch(() => {});
+  if (!process.argv.includes('--hidden') && !app.isPackaged) showWindow();
+});
+
+// Tepsi uygulaması: pencereler kapanınca çıkma
+app.on('window-all-closed', () => {});
+app.on('before-quit', () => { quitting = true; });
+app.on('will-quit', () => globalShortcut.unregisterAll());

@@ -1,0 +1,44 @@
+{
+  "name": "yt-toolkit",
+  "version": "0.1.0",
+  "description": "Panodaki YouTube linkinden video, ses, transkript ve kapak indirir.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test:core": "node scripts/test-core.js",
+    "dist": "electron-builder"
+  },
+  "build": {
+    "appId": "com.example.yttoolkit",
+    "productName": "YT Toolkit",
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "zip"
+      ]
+    },
+    "mac": {
+      "target": [
+        "zip"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ]
+    }
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "adm-zip": "^0.5.16",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

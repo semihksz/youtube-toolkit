@@ -1,0 +1,31 @@
+# `git tag v0.1.0 && git push --tags` yapınca Windows ZIP'ini derleyip Release'e yükler.
+# Araç kurulumu (tools.js) şimdilik yalnızca Windows'u desteklediği için mac/linux eklenmedi.
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:core
+        env:
+          TOOLS_DIR: ${{ runner.temp }}/tools
+      - run: npx electron-builder --win zip --publish never
+      - name: Checksum
+        shell: pwsh
+        run: Get-FileHash dist/*.zip -Algorithm SHA256 | Format-List
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
